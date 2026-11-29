@@ -2,14 +2,15 @@
   "name": "vayusetu",
   "version": "1.0.0",
   "private": true,
-  "description": "VayuSetu — Pure Backend-Only Next.js Air Quality Telemetry & VayuRisk-ML API Engine",
+  "description": "VayuSetu — Lightweight Backend-Only Next.js Telemetry, CPCB NAQI & VayuRisk-ML API Engine",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
     "train:model": "node scripts/train-risk-model.mjs",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
     "next": "15.5.29",

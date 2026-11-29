@@ -1,17 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
-import { findForecastWindows } from "@/lib/aqi";
+import { findSafestAndPeakWindows } from "@/lib/aqi";
 import { calculateRateLimiter, getClientIp } from "@/lib/rateLimit";
 import {
   computeWhatIfDeltas,
-  estimatePeakOverlapFromForecast,
+  estimatePeakOverlap,
   predictPersonalRisk,
+  resolveRiskInputFromConditions,
 } from "@/lib/riskModel";
-import type { CalculateApiResponse } from "@/lib/types";
-import {
-  buildRiskInputFromConditions,
-  calculateRequestSchema,
-} from "@/lib/validation";
-import { fetchLiveAirAndWeather } from "@/services/openMeteo";
+import type { CalculateResponse } from "@/lib/types";
+import { calculateRequestSchema } from "@/lib/validation";
+import { fetchLiveOpenMeteoTelemetry } from "@/services/openMeteo";
 
 export async function POST(request: NextRequest) {
   const clientIp = getClientIp(request.headers);
@@ -54,49 +52,48 @@ export async function POST(request: NextRequest) {
   const { latitude, longitude, conditions } = parsed.data;
 
   try {
-    const telemetry = await fetchLiveAirAndWeather(latitude, longitude);
-    const { safestWindow, peakWindow } = findForecastWindows(
+    const telemetry = await fetchLiveOpenMeteoTelemetry(latitude, longitude);
+    const { safestWindow, peakWindow } = findSafestAndPeakWindows(
       telemetry.hourlySeries
     );
 
-    const peakOverlap = estimatePeakOverlapFromForecast(
+    const peakSmogExposure = estimatePeakOverlap(
       telemetry.naqi.aqi,
       safestWindow,
       peakWindow,
       telemetry.hourlySeries
     );
 
-    const riskInput = buildRiskInputFromConditions({
-      pm25: telemetry.naqi.pollutants.pm2_5?.concentration ?? 0,
-      pm10: telemetry.naqi.pollutants.pm10?.concentration ?? 0,
-      no2: telemetry.naqi.pollutants.nitrogen_dioxide?.concentration ?? 0,
-      peakSmogExposure: peakOverlap,
+    const riskInput = resolveRiskInputFromConditions({
+      pm25: telemetry.naqi.subIndices.pm2_5?.rollingAvg ?? 0,
+      pm10: telemetry.naqi.subIndices.pm10?.rollingAvg ?? 0,
+      no2: telemetry.naqi.subIndices.nitrogen_dioxide?.rollingAvg ?? 0,
+      peakSmogExposure,
       conditions,
     });
 
-    const mlPrediction = predictPersonalRisk(riskInput);
+    const prediction = predictPersonalRisk(riskInput);
     const whatIfDeltas = computeWhatIfDeltas(riskInput);
 
-    const response: CalculateApiResponse = {
+    const payload: CalculateResponse = {
       aqi: telemetry.naqi.aqi,
       categoryCode: telemetry.naqi.categoryCode,
       dominantPollutant: telemetry.naqi.dominantPollutant,
-      pollutants: telemetry.naqi.pollutants,
+      pollutants: telemetry.naqi.subIndices,
       safestWindow,
       peakWindow,
       hourlySeries: telemetry.hourlySeries,
       weather: telemetry.weather,
       ml: {
-        exposureScore: mlPrediction.exposureScore,
-        riskLevelCode: mlPrediction.riskLevelCode,
-        featureContributions: mlPrediction.featureContributions,
+        exposureScore: prediction.exposureScore,
+        riskLevelCode: prediction.riskLevelCode,
+        featureContributions: prediction.featureContributions,
         whatIfDeltas,
-        metrics: mlPrediction.metrics,
-        baseInput: riskInput,
+        metrics: prediction.metrics,
       },
     };
 
-    return NextResponse.json(response, {
+    return NextResponse.json(payload, {
       status: 200,
       headers: {
         "Cache-Control": "no-store",
@@ -107,7 +104,7 @@ export async function POST(request: NextRequest) {
     const message =
       error instanceof Error
         ? error.message
-        : "Upstream telemetry calculation failed.";
+        : "Upstream telemetry fetch failed.";
     return NextResponse.json(
       { error: message },
       { status: 502, headers: { "Cache-Control": "no-store" } }

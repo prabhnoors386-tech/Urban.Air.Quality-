@@ -1,10 +1,9 @@
 import type { Metadata } from "next";
-import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "VayuSetu — Hyperlocal Air Quality & VayuRisk-ML Dashboard",
+  title: "VayuSetu API Engine",
   description:
-    "Live Open-Meteo AQI & weather, Nominatim & OpenAQ location resolution, CPCB NAQI rolling math, VayuRisk-ML simulation, and optional client-key AI insights.",
+    "Lightweight backend-only Next.js API engine for location lookup, Open-Meteo telemetry, official CPCB NAQI math, and VayuRisk-ML.",
 };
 
 export default function RootLayout({
@@ -14,7 +13,9 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body>{children}</body>
+      <body style={{ fontFamily: "system-ui, sans-serif", margin: "2rem", lineHeight: 1.5 }}>
+        {children}
+      </body>
     </html>
   );
 }

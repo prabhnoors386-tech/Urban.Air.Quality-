@@ -1,12 +1,12 @@
 import type {
-  CategoryCode,
-  HourlyMetricPoint,
+  CpcbCategoryCode,
   HourlyPollutantRow,
+  HourlySeriesPoint,
   NaqiResult,
   PollutantKey,
   PollutantMetric,
   PollutantSnapshot,
-  WindowSummary,
+  TimeWindowSummary,
 } from "@/lib/types";
 
 interface Breakpoint {
@@ -25,7 +25,7 @@ export const POLLUTANT_AVERAGING_HOURS: Record<PollutantKey, 24 | 8> = {
   carbon_monoxide: 8,
 };
 
-const POLLUTANT_UNIT: Record<PollutantKey, "ug/m3" | "mg/m3"> = {
+const POLLUTANT_UNITS: Record<PollutantKey, string> = {
   pm2_5: "ug/m3",
   pm10: "ug/m3",
   nitrogen_dioxide: "ug/m3",
@@ -34,7 +34,7 @@ const POLLUTANT_UNIT: Record<PollutantKey, "ug/m3" | "mg/m3"> = {
   carbon_monoxide: "mg/m3",
 };
 
-// Official Indian CPCB National Air Quality Index (NAQI) breakpoints
+// Official Indian CPCB National Air Quality Index (NAQI) breakpoint table (0-500)
 const CPCB_BREAKPOINTS: Record<PollutantKey, Breakpoint[]> = {
   pm2_5: [
     { bpLo: 0, bpHi: 30, iLo: 0, iHi: 50 },
@@ -113,8 +113,8 @@ export function computeSubIndex(pollutant: PollutantKey, concentration: number):
   return 500;
 }
 
-export function getCpcbCategoryCode(aqi: number): CategoryCode {
-  const clamped = Math.min(500, Math.max(0, Math.round(aqi)));
+export function getCpcbCategoryCode(naqi: number): CpcbCategoryCode {
+  const clamped = Math.min(500, Math.max(0, Math.round(naqi)));
   if (clamped <= 50) return "GOOD";
   if (clamped <= 100) return "SATISFACTORY";
   if (clamped <= 200) return "MODERATE";
@@ -156,7 +156,7 @@ export function computeRollingCpcbNaqi(
   targetIndex: number
 ): NaqiResult {
   if (targetIndex < 0 || targetIndex >= hourlyRows.length) {
-    throw new Error("Target hour index out of bounds for CPCB NAQI calculation.");
+    throw new Error("Target hour index out of bounds for rolling CPCB NAQI.");
   }
 
   const keys: PollutantKey[] = [
@@ -168,7 +168,7 @@ export function computeRollingCpcbNaqi(
     "sulphur_dioxide",
   ];
 
-  const pollutants: Record<PollutantKey, PollutantMetric | null> = {
+  const subIndices: Record<PollutantKey, PollutantMetric | null> = {
     pm2_5: null,
     pm10: null,
     nitrogen_dioxide: null,
@@ -178,8 +178,8 @@ export function computeRollingCpcbNaqi(
   };
 
   const targetRow = hourlyRows[targetIndex];
-  let dominantPollutant: PollutantKey | null = null;
   let maxSubIndex = -1;
+  let dominantPollutant: PollutantKey | null = null;
 
   for (const key of keys) {
     const windowHours = POLLUTANT_AVERAGING_HOURS[key];
@@ -197,7 +197,7 @@ export function computeRollingCpcbNaqi(
     }
 
     const rawInstant = targetRow[key];
-    const instantaneous =
+    const normalizedInstant =
       rawInstant !== null && rawInstant !== undefined && Number.isFinite(rawInstant)
         ? Number(
             (key === "carbon_monoxide"
@@ -208,12 +208,12 @@ export function computeRollingCpcbNaqi(
         : null;
 
     const subIndex = computeSubIndex(key, avg);
-    pollutants[key] = {
-      concentration: Number(avg.toFixed(key === "carbon_monoxide" ? 2 : 1)),
-      instantaneous,
-      unit: POLLUTANT_UNIT[key],
-      averagingWindowHours: windowHours,
+    subIndices[key] = {
+      instantaneous: normalizedInstant,
+      rollingAvg: Number(avg.toFixed(key === "carbon_monoxide" ? 2 : 1)),
+      averagingHours: windowHours,
       sampleHours: count,
+      unit: POLLUTANT_UNITS[key],
       subIndex,
     };
 
@@ -225,7 +225,7 @@ export function computeRollingCpcbNaqi(
 
   if (dominantPollutant === null || maxSubIndex < 0) {
     throw new Error(
-      "At least one valid pollutant concentration is required to compute CPCB NAQI."
+      "At least one valid pollutant concentration is required to compute rolling CPCB NAQI."
     );
   }
 
@@ -233,108 +233,79 @@ export function computeRollingCpcbNaqi(
     aqi: maxSubIndex,
     categoryCode: getCpcbCategoryCode(maxSubIndex),
     dominantPollutant,
-    pollutants,
+    subIndices,
   };
 }
 
-export function computeCpcbNaqi(snapshot: PollutantSnapshot): NaqiResult {
+export function computeCpcbNaqi(pollutants: PollutantSnapshot): NaqiResult {
   return computeRollingCpcbNaqi(
-    [{ timeIso: new Date().toISOString(), ...snapshot }],
+    [{ timeIso: new Date().toISOString(), ...pollutants }],
     0
   );
 }
 
-function addHoursToIso(isoStr: string, addHours: number): string {
-  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})/.exec(isoStr);
-  if (!match) return isoStr;
-  const dt = new Date(`${match[1]}T${match[2]}:${match[3]}:00+05:30`);
-  if (Number.isNaN(dt.getTime())) return isoStr;
-  dt.setHours(dt.getHours() + addHours);
-  const parts = new Intl.DateTimeFormat("sv-SE", {
-    timeZone: "Asia/Kolkata",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  })
-    .format(dt)
-    .replace(" ", "T");
-  return parts;
-}
-
-export function findForecastWindows(hourly: HourlyMetricPoint[]): {
-  safestWindow: WindowSummary;
-  peakWindow: WindowSummary;
+export function findSafestAndPeakWindows(hourlySeries: HourlySeriesPoint[]): {
+  safestWindow: TimeWindowSummary;
+  peakWindow: TimeWindowSummary;
 } {
-  if (hourly.length === 0) {
-    throw new Error("Cannot compute forecast windows from an empty hourly series.");
+  if (hourlySeries.length === 0) {
+    throw new Error("Cannot evaluate forecast windows on empty hourly series.");
   }
 
-  if (hourly.length === 1) {
-    const only = hourly[0];
-    const win: WindowSummary = {
-      startTime: only.time,
-      endTime: addHoursToIso(only.time, 1),
-      avgAqi: only.aqi,
-      avgPm25: Number((only.pm2_5 ?? 0).toFixed(1)),
+  if (hourlySeries.length === 1) {
+    const only = hourlySeries[0];
+    const single: TimeWindowSummary = {
       startIndex: 0,
       endIndex: 0,
+      startTimeIso: only.timeIso,
+      endTimeIso: only.timeIso,
+      avgAqi: only.aqi,
+      avgPm25: Number((only.pm2_5 ?? 0).toFixed(1)),
     };
-    return { safestWindow: win, peakWindow: win };
+    return { safestWindow: single, peakWindow: single };
   }
 
   let bestIdx = 0;
   let bestAvg = Infinity;
+  let bestPm = Infinity;
   let worstIdx = 0;
   let worstAvg = -Infinity;
+  let worstPm = -Infinity;
 
-  for (let i = 0; i < hourly.length - 1; i++) {
-    const avgAqi = (hourly[i].aqi + hourly[i + 1].aqi) / 2;
-    const avgPm = ((hourly[i].pm2_5 ?? 0) + (hourly[i + 1].pm2_5 ?? 0)) / 2;
+  for (let i = 0; i < hourlySeries.length - 1; i++) {
+    const avgAqi = (hourlySeries[i].aqi + hourlySeries[i + 1].aqi) / 2;
+    const avgPm =
+      ((hourlySeries[i].pm2_5 ?? 0) + (hourlySeries[i + 1].pm2_5 ?? 0)) / 2;
 
-    if (
-      avgAqi < bestAvg ||
-      (avgAqi === bestAvg &&
-        avgPm <
-          ((hourly[bestIdx].pm2_5 ?? 0) + (hourly[bestIdx + 1].pm2_5 ?? 0)) / 2)
-    ) {
+    if (avgAqi < bestAvg || (avgAqi === bestAvg && avgPm < bestPm)) {
       bestAvg = avgAqi;
+      bestPm = avgPm;
       bestIdx = i;
     }
 
-    if (
-      avgAqi > worstAvg ||
-      (avgAqi === worstAvg &&
-        avgPm >
-          ((hourly[worstIdx].pm2_5 ?? 0) + (hourly[worstIdx + 1].pm2_5 ?? 0)) / 2)
-    ) {
+    if (avgAqi > worstAvg || (avgAqi === worstAvg && avgPm > worstPm)) {
       worstAvg = avgAqi;
+      worstPm = avgPm;
       worstIdx = i;
     }
   }
 
   return {
     safestWindow: {
-      startTime: hourly[bestIdx].time,
-      endTime: addHoursToIso(hourly[bestIdx + 1].time, 1),
-      avgAqi: Math.round(bestAvg),
-      avgPm25: Number(
-        (((hourly[bestIdx].pm2_5 ?? 0) + (hourly[bestIdx + 1].pm2_5 ?? 0)) / 2).toFixed(1)
-      ),
       startIndex: bestIdx,
       endIndex: bestIdx + 1,
+      startTimeIso: hourlySeries[bestIdx].timeIso,
+      endTimeIso: hourlySeries[bestIdx + 1].timeIso,
+      avgAqi: Math.round(bestAvg),
+      avgPm25: Number(bestPm.toFixed(1)),
     },
     peakWindow: {
-      startTime: hourly[worstIdx].time,
-      endTime: addHoursToIso(hourly[worstIdx + 1].time, 1),
-      avgAqi: Math.round(worstAvg),
-      avgPm25: Number(
-        (((hourly[worstIdx].pm2_5 ?? 0) + (hourly[worstIdx + 1].pm2_5 ?? 0)) / 2).toFixed(1)
-      ),
       startIndex: worstIdx,
       endIndex: worstIdx + 1,
+      startTimeIso: hourlySeries[worstIdx].timeIso,
+      endTimeIso: hourlySeries[worstIdx + 1].timeIso,
+      avgAqi: Math.round(worstAvg),
+      avgPm25: Number(worstPm.toFixed(1)),
     },
   };
 }

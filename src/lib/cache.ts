@@ -83,6 +83,5 @@ export class TtlCache<T> {
   }
 }
 
-export const telemetryCache = new TtlCache<unknown>(DEFAULT_CACHE_TTL_MS, 200);
-export const nominatimCache = new TtlCache<unknown>(DEFAULT_CACHE_TTL_MS, 300);
-export const openAqCache = new TtlCache<unknown>(DEFAULT_CACHE_TTL_MS, 300);
+export const locationCache = new TtlCache<unknown>(DEFAULT_CACHE_TTL_MS, 300);
+export const telemetryCache = new TtlCache<unknown>(DEFAULT_CACHE_TTL_MS, 250);

@@ -1,14 +1,17 @@
 import modelArtifact from "@/data/risk-model.json";
 import type {
+  CalculateConditions,
   CommuteMode,
   FeatureContribution,
-  HourlyMetricPoint,
+  HourlySeriesPoint,
   RiskLevelCode,
   RiskModelMetrics,
   RiskPredictionInput,
-  WhatIfDeltaEntry,
-  WhatIfDeltas,
-  WindowSummary,
+  RiskPredictionResult,
+  SimulatorToggles,
+  TimeWindowSummary,
+  VulnerabilityProfile,
+  WhatIfDelta,
 } from "@/lib/types";
 
 const DAILY_COMMUTE_CO2_GRAMS: Record<CommuteMode, number> = {
@@ -91,28 +94,29 @@ export function getRiskLevelCode(score: number): RiskLevelCode {
   return "CRITICAL";
 }
 
+function classifyDirectionCode(
+  points: number
+): "INCREASES" | "REDUCES" | "NEUTRAL" {
+  if (points > 0.25) return "INCREASES";
+  if (points < -0.25) return "REDUCES";
+  return "NEUTRAL";
+}
+
 export function getModelMetrics(): RiskModelMetrics {
   return {
     modelName: modelArtifact.modelName,
     version: modelArtifact.version,
     lambda: modelArtifact.lambda,
     totalScenarios: modelArtifact.dataset.totalScenarios,
-    trainScenarios: modelArtifact.dataset.trainScenarios,
-    validationScenarios: modelArtifact.dataset.validationScenarios,
     validationR2: modelArtifact.metrics.validation.r2,
     validationMae: modelArtifact.metrics.validation.mae,
     validationRmse: modelArtifact.metrics.validation.rmse,
   };
 }
 
-export function predictPersonalRisk(input: RiskPredictionInput): {
-  exposureScore: number;
-  rawScore: number;
-  riskLevelCode: RiskLevelCode;
-  baselineScore: number;
-  featureContributions: FeatureContribution[];
-  metrics: RiskModelMetrics;
-} {
+export function predictPersonalRisk(
+  input: RiskPredictionInput
+): RiskPredictionResult {
   const features = buildFeatureVector(input);
   const { intercept, weights, means, stds, referenceFeatures } = modelArtifact;
 
@@ -121,7 +125,8 @@ export function predictPersonalRisk(input: RiskPredictionInput): {
 
   for (let j = 0; j < features.length; j++) {
     baselineScore += weights[j] * ((referenceFeatures[j] - means[j]) / stds[j]);
-    featureDeltas[j] = weights[j] * ((features[j] - referenceFeatures[j]) / stds[j]);
+    featureDeltas[j] =
+      weights[j] * ((features[j] - referenceFeatures[j]) / stds[j]);
   }
 
   const rawScore = baselineScore + featureDeltas.reduce((acc, v) => acc + v, 0);
@@ -130,15 +135,23 @@ export function predictPersonalRisk(input: RiskPredictionInput): {
   const sumIndices = (indices: number[]): number =>
     Number(indices.reduce((sum, idx) => sum + featureDeltas[idx], 0).toFixed(1));
 
-  const featureContributions: FeatureContribution[] = [
-    { key: "pm25", points: sumIndices([0, 1]) },
+  const grouped: Array<{ key: string; points: number }> = [
+    { key: "pm2_5", points: sumIndices([0, 1]) },
     { key: "pm10", points: sumIndices([2, 3]) },
-    { key: "no2", points: sumIndices([4]) },
+    { key: "nitrogen_dioxide", points: sumIndices([4]) },
     { key: "vulnerability", points: sumIndices([11, 12, 13]) },
-    { key: "commuteAndTiming", points: sumIndices([5, 6, 7, 8, 9, 10]) },
-    { key: "n95Protection", points: sumIndices([14, 15]) },
-    { key: "indoorSetup", points: sumIndices([16, 17, 18, 19]) },
-  ].sort((a, b) => Math.abs(b.points) - Math.abs(a.points));
+    { key: "commute_and_timing", points: sumIndices([5, 6, 7, 8, 9, 10]) },
+    { key: "n95_protection", points: sumIndices([14, 15]) },
+    { key: "indoor_setup", points: sumIndices([16, 17, 18, 19]) },
+  ];
+
+  const featureContributions: FeatureContribution[] = grouped
+    .map((entry) => ({
+      key: entry.key,
+      points: entry.points,
+      directionCode: classifyDirectionCode(entry.points),
+    }))
+    .sort((a, b) => Math.abs(b.points) - Math.abs(a.points));
 
   return {
     exposureScore,
@@ -150,83 +163,175 @@ export function predictPersonalRisk(input: RiskPredictionInput): {
   };
 }
 
-export function evaluateWhatIfScenario(
+export function simulateIntervention(
   baseInput: RiskPredictionInput,
-  patch: Partial<RiskPredictionInput>
-): WhatIfDeltaEntry {
-  const baseScore = predictPersonalRisk(baseInput).exposureScore;
-  const nextInput: RiskPredictionInput = {
+  toggles: SimulatorToggles
+): WhatIfDelta {
+  const before = predictPersonalRisk(baseInput);
+  const nextCommute: CommuteMode =
+    toggles.commuteSwap === "keep" ? baseInput.commuteMode : toggles.commuteSwap;
+
+  const afterInput: RiskPredictionInput = {
     ...baseInput,
-    ...patch,
+    commuteMode: nextCommute,
+    peakSmogExposure: toggles.shiftToSafestWindow
+      ? Math.min(baseInput.peakSmogExposure, 0.05)
+      : baseInput.peakSmogExposure,
     outdoorHours:
-      patch.commuteMode === "wfh" && baseInput.commuteMode !== "wfh"
+      nextCommute === "wfh" && baseInput.commuteMode !== "wfh"
         ? Math.max(0.4, Number((baseInput.outdoorHours * 0.45).toFixed(2)))
-        : (patch.outdoorHours ?? baseInput.outdoorHours),
+        : baseInput.outdoorHours,
+    wearsN95: baseInput.wearsN95 || toggles.wearN95,
+    hasHepa: baseInput.hasHepa || toggles.enableHepa,
+    indoorMitigation: baseInput.indoorMitigation || toggles.enableWetMopSealing,
   };
 
-  const nextScore = predictPersonalRisk(nextInput).exposureScore;
-  const deltaPoints = Number((nextScore - baseScore).toFixed(1));
-  const reduction = Math.max(0, baseScore - nextScore);
-  const relativeReductionPct =
-    baseScore > 0 ? Number(((reduction / baseScore) * 100).toFixed(1)) : 0;
+  const after = predictPersonalRisk(afterInput);
+  const deltaPoints = Number(
+    Math.max(0, before.exposureScore - after.exposureScore).toFixed(1)
+  );
+  const reductionPct =
+    before.exposureScore > 0
+      ? Number(((deltaPoints / before.exposureScore) * 100).toFixed(1))
+      : 0;
 
-  const baseCo2 = DAILY_COMMUTE_CO2_GRAMS[baseInput.commuteMode];
-  const nextCo2 = DAILY_COMMUTE_CO2_GRAMS[nextInput.commuteMode];
+  const co2SavedGramsPerDay = Math.max(
+    0,
+    DAILY_COMMUTE_CO2_GRAMS[baseInput.commuteMode] -
+      DAILY_COMMUTE_CO2_GRAMS[afterInput.commuteMode]
+  );
 
   return {
-    exposureScore: nextScore,
+    afterScore: after.exposureScore,
     deltaPoints,
-    relativeReductionPct,
-    estimatedCo2SavedGramsPerDay: Math.max(0, baseCo2 - nextCo2),
+    reductionPct,
+    co2SavedGramsPerDay,
   };
 }
 
-export function computeWhatIfDeltas(baseInput: RiskPredictionInput): WhatIfDeltas {
-  const shiftToSafestWindow = evaluateWhatIfScenario(baseInput, {
-    peakSmogExposure: Math.min(baseInput.peakSmogExposure, 0.05),
-  });
-  const wearN95 = evaluateWhatIfScenario(baseInput, { wearsN95: true });
-  const enablePurifier = evaluateWhatIfScenario(baseInput, { hasHepa: true });
-  const metroBusSwap = evaluateWhatIfScenario(baseInput, {
-    commuteMode: "metro_bus",
-  });
-  const wfhSwap = evaluateWhatIfScenario(baseInput, { commuteMode: "wfh" });
-  const indoorShield = evaluateWhatIfScenario(baseInput, {
-    hasHepa: true,
-    indoorMitigation: true,
-  });
-  const combinedMitigation = evaluateWhatIfScenario(baseInput, {
-    peakSmogExposure: Math.min(baseInput.peakSmogExposure, 0.05),
-    wearsN95: true,
-    hasHepa: true,
-    indoorMitigation: true,
-    commuteMode: "wfh",
-  });
+const NO_TOGGLES: SimulatorToggles = {
+  shiftToSafestWindow: false,
+  wearN95: false,
+  enableHepa: false,
+  enableWetMopSealing: false,
+  commuteSwap: "keep",
+};
 
+export function computeWhatIfDeltas(baseInput: RiskPredictionInput) {
   return {
-    shiftToSafestWindow,
-    wearN95,
-    enablePurifier,
-    metroBusSwap,
-    wfhSwap,
-    combinedMitigation,
-    withN95Score: wearN95.exposureScore,
-    withCleanCommuteScore: metroBusSwap.exposureScore,
-    withSafestHourScore: shiftToSafestWindow.exposureScore,
-    withIndoorShieldScore: indoorShield.exposureScore,
-    dailyCo2SavedGrams: metroBusSwap.estimatedCo2SavedGramsPerDay,
+    wearN95: simulateIntervention(baseInput, { ...NO_TOGGLES, wearN95: true }),
+    enablePurifier: simulateIntervention(baseInput, {
+      ...NO_TOGGLES,
+      enableHepa: true,
+    }),
+    shiftToSafestWindow: simulateIntervention(baseInput, {
+      ...NO_TOGGLES,
+      shiftToSafestWindow: true,
+    }),
+    commuteMetroBus: simulateIntervention(baseInput, {
+      ...NO_TOGGLES,
+      commuteSwap: "metro_bus",
+    }),
+    commuteCarpool: simulateIntervention(baseInput, {
+      ...NO_TOGGLES,
+      commuteSwap: "carpool",
+    }),
+    commuteWfh: simulateIntervention(baseInput, {
+      ...NO_TOGGLES,
+      commuteSwap: "wfh",
+    }),
+    combinedProtective: simulateIntervention(baseInput, {
+      shiftToSafestWindow: true,
+      wearN95: true,
+      enableHepa: true,
+      enableWetMopSealing: true,
+      commuteSwap:
+        baseInput.commuteMode === "solo_car" ||
+        baseInput.commuteMode === "two_wheeler"
+          ? "metro_bus"
+          : "keep",
+    }),
   };
 }
 
-export function estimatePeakOverlapFromForecast(
+export function estimatePeakOverlap(
   currentAqi: number,
-  safestWindow: WindowSummary,
-  peakWindow: WindowSummary,
-  hourly: HourlyMetricPoint[]
+  safestWindow: TimeWindowSummary,
+  peakWindow: TimeWindowSummary,
+  hourlySeries: HourlySeriesPoint[]
 ): number {
   const span = Math.max(10, peakWindow.avgAqi - safestWindow.avgAqi);
-  const currentRatio = (currentAqi - safestWindow.avgAqi) / span;
-  const nearPeakFactor =
-    hourly[0] && peakWindow.startIndex <= 0 && peakWindow.endIndex >= 0 ? 0.25 : 0;
-  return Number(clamp(currentRatio * 0.75 + nearPeakFactor + 0.15, 0.05, 0.95).toFixed(3));
+  const ratio = (currentAqi - safestWindow.avgAqi) / span;
+  const inPeak =
+    hourlySeries[0] &&
+    (peakWindow.startIndex === 0 || peakWindow.endIndex === 0)
+      ? 0.25
+      : 0;
+  return Number(clamp(ratio * 0.75 + inPeak + 0.15, 0.05, 0.95).toFixed(3));
+}
+
+function mapVulnerability(
+  val?: VulnerabilityProfile | number
+): VulnerabilityProfile {
+  if (typeof val === "string") return val;
+  if (typeof val === "number") {
+    if (val >= 1.4) return "senior_respiratory";
+    if (val >= 1.2) return "children";
+    if (val >= 1.05) return "athlete_student";
+    return "commuter";
+  }
+  return "commuter";
+}
+
+function mapCommute(
+  commuteFactor?: CommuteMode | number,
+  mode?: CalculateConditions["mode"]
+): CommuteMode {
+  if (typeof commuteFactor === "string") return commuteFactor;
+  if (typeof commuteFactor === "number") {
+    if (commuteFactor >= 1.4) return "two_wheeler";
+    if (commuteFactor >= 1.15) return "solo_car";
+    if (commuteFactor >= 0.95) return "carpool";
+    if (commuteFactor >= 0.6) return "metro_bus";
+    return "wfh";
+  }
+  if (
+    mode === "two_wheeler" ||
+    mode === "solo_car" ||
+    mode === "carpool" ||
+    mode === "metro_bus" ||
+    mode === "wfh"
+  ) {
+    return mode;
+  }
+  if (mode === "home") return "wfh";
+  return "metro_bus";
+}
+
+export function resolveRiskInputFromConditions(params: {
+  pm25: number;
+  pm10: number;
+  no2: number;
+  peakSmogExposure: number;
+  conditions?: CalculateConditions;
+}): RiskPredictionInput {
+  const c = params.conditions ?? {};
+  const commuteMode = mapCommute(c.commuteFactor, c.mode);
+  const profile = mapVulnerability(c.vulnerabilityFactor);
+  const outdoorHours =
+    c.outdoorHours ??
+    (c.mode === "home" ? 0.8 : c.mode === "outside" ? 3.0 : 1.5);
+
+  return {
+    pm25: params.pm25,
+    pm10: params.pm10,
+    no2: params.no2,
+    outdoorHours,
+    peakSmogExposure: params.peakSmogExposure,
+    commuteMode,
+    profile,
+    wearsN95: c.hasN95 ?? false,
+    hasHepa: c.hasPurifier ?? false,
+    indoorMitigation: c.mode === "home" || Boolean(c.hasPurifier),
+  };
 }

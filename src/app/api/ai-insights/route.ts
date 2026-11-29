@@ -1,15 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { aiInsightsRateLimiter, getClientIp } from "@/lib/rateLimit";
-import type { AiInsightsApiResponse } from "@/lib/types";
-import {
-  aiInsightsRequestSchema,
-  detectPromptInjection,
-} from "@/lib/validation";
+import { aiInsightsRequestSchema } from "@/lib/validation";
 
 const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
-const GEMINI_TIMEOUT_MS = 12000;
+const TIMEOUT_MS = 12000;
 
-interface GeminiGenerateContentResponse {
+interface GeminiGenerateResponse {
   candidates?: Array<{
     content?: {
       parts?: Array<{ text?: string }>;
@@ -17,6 +13,7 @@ interface GeminiGenerateContentResponse {
   }>;
   error?: {
     message?: string;
+    code?: number;
   };
 }
 
@@ -60,19 +57,9 @@ export async function POST(request: NextRequest) {
 
   const { calculatedData, apiKey, model } = parsed.data;
   if (!apiKey) {
-    const disabled: AiInsightsApiResponse = { enabled: false };
-    return NextResponse.json(disabled, {
-      status: 200,
-      headers: { "Cache-Control": "no-store" },
-    });
-  }
-
-  const serializedData = JSON.stringify(calculatedData);
-  const safety = detectPromptInjection(serializedData);
-  if (!safety.safe) {
     return NextResponse.json(
-      { error: safety.reason ?? "Unsafe calculatedData payload." },
-      { status: 400, headers: { "Cache-Control": "no-store" } }
+      { enabled: false },
+      { status: 200, headers: { "Cache-Control": "no-store" } }
     );
   }
 
@@ -80,66 +67,79 @@ export async function POST(request: NextRequest) {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(targetModel)}:generateContent`;
 
   try {
-    const res = await fetch(endpoint, {
+    const geminiRes = await fetch(endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "x-goog-api-key": apiKey,
       },
       body: JSON.stringify({
-          systemInstruction: {
+        systemInstruction: {
+          parts: [
+            {
+              text: "Interpret only the pre-calculated JSON metrics provided. Do not alter or invent air quality, weather, or ML values.",
+            },
+          ],
+        },
+        contents: [
+          {
+            role: "user",
             parts: [
               {
-                text: "You are VayuSetu's air-quality analyst. Interpret ONLY the provided pre-calculated JSON numbers (CPCB AQI, pollutants, safestWindow, peakWindow, weather, and VayuRisk-ML scores). Never invent or alter any number. Output concise sections: 1) Summary Verdict, 2) Tailored Daily Routine (anchored to safestWindow and peakWindow), and 3) Indoor & Commute Steps.",
+                text: JSON.stringify(calculatedData),
               },
             ],
           },
-          contents: [
-            {
-              role: "user",
-              parts: [
-                {
-                  text: `Generate tailored daily routines and indoor steps strictly from this pre-calculated telemetry JSON:\n${serializedData}`,
-                },
-              ],
-            },
-          ],
+        ],
       }),
-      signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
       cache: "no-store",
     });
 
-    const json = (await res.json()) as GeminiGenerateContentResponse;
-    if (!res.ok) {
+    const data = (await geminiRes.json()) as GeminiGenerateResponse;
+    if (!geminiRes.ok) {
       return NextResponse.json(
         {
-          error: json.error?.message || `Gemini API returned HTTP ${res.status}.`,
+          enabled: true,
+          error:
+            data.error?.message ||
+            `Gemini upstream error (HTTP ${geminiRes.status}).`,
         },
-        { status: res.status >= 400 && res.status < 500 ? res.status : 502, headers: { "Cache-Control": "no-store" } }
+        {
+          status: geminiRes.status >= 400 && geminiRes.status < 500 ? 400 : 502,
+          headers: { "Cache-Control": "no-store" },
+        }
       );
     }
 
-    const insights =
-      json.candidates?.[0]?.content?.parts
+    const text =
+      data.candidates?.[0]?.content?.parts
         ?.map((p) => p.text ?? "")
         .join("")
-        .trim() || "";
+        .trim() ?? "";
 
-    const response: AiInsightsApiResponse = {
-      enabled: true,
-      model: targetModel,
-      insights,
-    };
-
-    return NextResponse.json(response, {
-      status: 200,
-      headers: { "Cache-Control": "no-store" },
-    });
+    return NextResponse.json(
+      {
+        enabled: true,
+        model: targetModel,
+        response: text,
+        raw: data,
+      },
+      {
+        status: 200,
+        headers: {
+          "Cache-Control": "no-store",
+          "X-RateLimit-Remaining": String(rate.remaining),
+        },
+      }
+    );
   } catch (error) {
     const message =
-      error instanceof Error ? error.message : "Gemini request failed.";
+      error instanceof Error
+        ? error.message
+        : "Gemini pass-through request failed.";
     return NextResponse.json(
-      { error: message },
+      { enabled: true, error: message },
       { status: 502, headers: { "Cache-Control": "no-store" } }
     );
   }

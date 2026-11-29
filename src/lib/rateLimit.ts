@@ -48,7 +48,10 @@ export class InMemoryRateLimiter {
     }
 
     if (existing.count >= this.limit) {
-      const retryAfterSeconds = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((existing.resetAt - now) / 1000)
+      );
       return {
         allowed: false,
         limit: this.limit,

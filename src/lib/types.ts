@@ -6,15 +6,13 @@ export type PollutantKey =
   | "ozone"
   | "carbon_monoxide";
 
-export type CategoryCode =
+export type CpcbCategoryCode =
   | "GOOD"
   | "SATISFACTORY"
   | "MODERATE"
   | "POOR"
   | "VERY_POOR"
   | "SEVERE";
-
-export type RiskLevelCode = "LOW" | "ELEVATED" | "HIGH" | "CRITICAL";
 
 export type AreaType = "village" | "campus" | "town" | "city" | "region";
 
@@ -31,6 +29,29 @@ export type VulnerabilityProfile =
   | "commuter"
   | "athlete_student";
 
+export type RiskLevelCode = "LOW" | "ELEVATED" | "HIGH" | "CRITICAL";
+
+export interface ResolvedPlace {
+  locality: string;
+  district: string | null;
+  state: string | null;
+  country: string | null;
+  areaType: AreaType;
+}
+
+export interface NearestCenter {
+  name: string;
+  distanceKm: number;
+  latitude: number;
+  longitude: number;
+  provider: string;
+}
+
+export interface LocationResponse {
+  resolvedPlace: ResolvedPlace;
+  nearestCenter: NearestCenter | null;
+}
+
 export interface PollutantSnapshot {
   pm2_5: number | null;
   pm10: number | null;
@@ -45,45 +66,45 @@ export interface HourlyPollutantRow extends PollutantSnapshot {
 }
 
 export interface PollutantMetric {
-  concentration: number;
   instantaneous: number | null;
-  unit: "ug/m3" | "mg/m3";
-  averagingWindowHours: 24 | 8;
+  rollingAvg: number;
+  averagingHours: 24 | 8;
   sampleHours: number;
+  unit: string;
   subIndex: number;
 }
 
 export interface NaqiResult {
   aqi: number;
-  categoryCode: CategoryCode;
+  categoryCode: CpcbCategoryCode;
   dominantPollutant: PollutantKey;
-  pollutants: Record<PollutantKey, PollutantMetric | null>;
+  subIndices: Record<PollutantKey, PollutantMetric | null>;
 }
 
-export interface HourlyMetricPoint {
-  time: string;
+export interface TimeWindowSummary {
+  startIndex: number;
+  endIndex: number;
+  startTimeIso: string;
+  endTimeIso: string;
+  avgAqi: number;
+  avgPm25: number;
+}
+
+export interface HourlySeriesPoint {
+  timeIso: string;
   aqi: number;
-  categoryCode: CategoryCode;
+  categoryCode: CpcbCategoryCode;
   dominantPollutant: PollutantKey;
   pm2_5: number | null;
   pm10: number | null;
   nitrogen_dioxide: number | null;
-  ozone: number | null;
-  carbon_monoxide: number | null;
   sulphur_dioxide: number | null;
+  ozone: number | null;
+  carbon_monoxide_mg: number | null;
   temperatureC: number | null;
   relativeHumidityPct: number | null;
   windSpeedKmh: number | null;
   surfacePressureHpa: number | null;
-}
-
-export interface WindowSummary {
-  startTime: string;
-  endTime: string;
-  avgAqi: number;
-  avgPm25: number;
-  startIndex: number;
-  endIndex: number;
 }
 
 export interface WeatherMetrics {
@@ -93,29 +114,13 @@ export interface WeatherMetrics {
   surfacePressureHpa: number | null;
 }
 
-export interface ResolvedPlace {
-  locality: string;
-  district: string | null;
-  state: string | null;
-  country: string;
-  areaType: AreaType;
-}
-
-export interface NearestCenter {
-  name: string;
-  distanceKm: number;
-  latitude: number;
-  longitude: number;
-  provider: string;
-}
-
-export interface LocationApiResponse {
-  resolvedPlace: ResolvedPlace;
-  nearestCenter: NearestCenter | null;
-}
-
-export interface CalculateConditionsInput {
-  mode?: CommuteMode | "indoor" | "outdoor";
+export interface CalculateConditions {
+  mode?:
+    | "home"
+    | "outside"
+    | "commute"
+    | "custom"
+    | CommuteMode;
   vulnerabilityFactor?: VulnerabilityProfile | number;
   commuteFactor?: CommuteMode | number;
   outdoorHours?: number;
@@ -139,27 +144,22 @@ export interface RiskPredictionInput {
 export interface FeatureContribution {
   key: string;
   points: number;
+  directionCode: "INCREASES" | "REDUCES" | "NEUTRAL";
 }
 
-export interface WhatIfDeltaEntry {
-  exposureScore: number;
+export interface WhatIfDelta {
+  afterScore: number;
   deltaPoints: number;
-  relativeReductionPct: number;
-  estimatedCo2SavedGramsPerDay: number;
+  reductionPct: number;
+  co2SavedGramsPerDay: number;
 }
 
-export interface WhatIfDeltas {
-  shiftToSafestWindow: WhatIfDeltaEntry;
-  wearN95: WhatIfDeltaEntry;
-  enablePurifier: WhatIfDeltaEntry;
-  metroBusSwap: WhatIfDeltaEntry;
-  wfhSwap: WhatIfDeltaEntry;
-  combinedMitigation: WhatIfDeltaEntry;
-  withN95Score: number;
-  withCleanCommuteScore: number;
-  withSafestHourScore: number;
-  withIndoorShieldScore: number;
-  dailyCo2SavedGrams: number;
+export interface SimulatorToggles {
+  shiftToSafestWindow: boolean;
+  wearN95: boolean;
+  enableHepa: boolean;
+  enableWetMopSealing: boolean;
+  commuteSwap: "keep" | CommuteMode;
 }
 
 export interface RiskModelMetrics {
@@ -167,36 +167,42 @@ export interface RiskModelMetrics {
   version: string;
   lambda: number;
   totalScenarios: number;
-  trainScenarios: number;
-  validationScenarios: number;
   validationR2: number;
   validationMae: number;
   validationRmse: number;
 }
 
-export interface MlCalculationOutput {
+export interface RiskPredictionResult {
   exposureScore: number;
+  rawScore: number;
   riskLevelCode: RiskLevelCode;
+  baselineScore: number;
   featureContributions: FeatureContribution[];
-  whatIfDeltas: WhatIfDeltas;
   metrics: RiskModelMetrics;
-  baseInput?: RiskPredictionInput;
 }
 
-export interface CalculateApiResponse {
+export interface CalculateResponse {
   aqi: number;
-  categoryCode: CategoryCode;
+  categoryCode: CpcbCategoryCode;
   dominantPollutant: PollutantKey;
   pollutants: Record<PollutantKey, PollutantMetric | null>;
-  safestWindow: WindowSummary;
-  peakWindow: WindowSummary;
-  hourlySeries: HourlyMetricPoint[];
+  safestWindow: TimeWindowSummary;
+  peakWindow: TimeWindowSummary;
+  hourlySeries: HourlySeriesPoint[];
   weather: WeatherMetrics;
-  ml: MlCalculationOutput;
-}
-
-export interface AiInsightsApiResponse {
-  enabled: boolean;
-  model?: string;
-  insights?: string;
+  ml: {
+    exposureScore: number;
+    riskLevelCode: RiskLevelCode;
+    featureContributions: FeatureContribution[];
+    whatIfDeltas: {
+      wearN95: WhatIfDelta;
+      enablePurifier: WhatIfDelta;
+      shiftToSafestWindow: WhatIfDelta;
+      commuteMetroBus: WhatIfDelta;
+      commuteCarpool: WhatIfDelta;
+      commuteWfh: WhatIfDelta;
+      combinedProtective: WhatIfDelta;
+    };
+    metrics: RiskModelMetrics;
+  };
 }
