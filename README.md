@@ -1,44 +1,44 @@
-# VayuSetu — Lightweight Backend-Only Air Quality & ML API Engine
+# VayuSetu — Zero-Key Hyperlocal Air Quality & VayuRisk-ML Platform
 
-**VayuSetu** is a pure, lightweight backend-only Next.js API engine for location hierarchy lookup, nearest monitoring station discovery, live Open-Meteo telemetry, official rolling-window Indian CPCB NAQI math, and local `VayuRisk-ML` Ridge Regression exposure scoring—with zero frontend bloat and zero required server-side API keys.
+**VayuSetu** is a modular Next.js TypeScript application for real-time hyperlocal air-quality telemetry, rolling CPCB NAQI computation, nearest monitoring station lookup, and local `VayuRisk-ML` exposure scoring—requiring **zero server-side API keys**.
 
 ---
 
 ## 1. Chosen Vertical
 
-**Civic & Environmental Health Backend API / Hyperlocal Exposure Scoring Engine**
+**Civic & Household Environmental Health / Hyperlocal Air Quality Decision Support**
 
-Designed as a fast, deterministic JSON backend service returning clean geographic, atmospheric, CPCB NAQI, and personal exposure ML metrics for any client application or optional client-key LLM layer.
+Residents across Indian cities (`Amritsar`, `Delhi`, `Mumbai`, `Kolkata`), university campuses, and villages gain hyperlocal exposure scores, cleanest 2-hour windows, and actionable protective swaps without cloud LLM billing or `.env` API keys.
 
 ---
 
 ## 2. Approach and Decision-Making Logic
 
-1. **Zero Frontend Bloat**: All React UI components, Tailwind CSS, PostCSS, browser DOM testing tools, and local prose advisors are removed. `src/app/page.tsx` renders only a minimal plain-HTML endpoint directory.
-2. **Parallel Location & Station Lookup (`GET /api/location`)**:
-   - Validates `lat` (`-90..90`) and `lon` (`-180..180`) with Zod.
-   - Queries OpenStreetMap Nominatim (`zoom=16&addressdetails=1`) and OpenAQ v3 (`radius=25000&limit=3`) in parallel with 8s timeouts and a 10-minute TTL cache.
-3. **Pure Numerical Telemetry & ML Brain (`POST /api/calculate`)**:
-   - Fetches live Open-Meteo Air Quality (`pm2_5`, `pm10`, `nitrogen_dioxide`, `sulphur_dioxide`, `ozone`, `carbon_monoxide`) and Open-Meteo Weather (`temperature_2m`, `relative_humidity_2m`, `wind_speed_10m`, `surface_pressure`) in parallel with 8s timeouts and a 10-minute TTL cache.
-   - Computes official rolling CPCB NAQI (24h rolling avg for PM2.5/PM10/NO₂/SO₂; 8h rolling avg for O₃/CO in $\text{mg/m}^3$), dynamic safest/peak 2-hour windows, and `VayuRisk-ML` Ridge Regression (`lambda=1.5`, `src/data/risk-model.json` < 2 KB) numeric outputs (`exposureScore`, `riskLevelCode`, `featureContributions`, `whatIfDeltas`, `metrics`).
-4. **Optional Client-Key Pass-Through (`POST /api/ai-insights`)**:
-   - Returns `200 OK` `{ "enabled": false }` when no `apiKey` is supplied, or forwards pre-calculated JSON numbers to Gemini using the caller's ephemeral `apiKey` without server persistence.
+1. **Modular Single-Responsibility Architecture**:
+   - **Core Libraries (`src/lib/`)**: `aqi.ts` (CPCB NAQI math), `aqiMeta.ts` (category styles & IST formatters), `indianDefaults.ts` (quick cities `Amritsar`, `Delhi`, `Mumbai`, `Kolkata` & Indian defaults), `riskModel.ts` (`VayuRisk-ML` inference & What-If simulator), `localGuidance.ts` (routine/indoor/checklist engine), `apiHelpers.ts` (rate limiting & JSON validation helpers), `cache.ts` (10-min TTL cache), `rateLimit.ts`, `validation.ts`, `types.ts`.
+   - **Services (`src/services/`)**: `http.ts` (shared timeout & OSM helpers), `locationService.ts` (parallel Nominatim reverse-geocoding + OpenAQ v3 25 km lookup with clean `telemetryFallback` status), `geocodeService.ts` (parallel Nominatim + Open-Meteo forward geocoding), `openMeteo.ts` (live 48h history/forecast air & weather with `surface_pressure`), `geminiInsights.ts` (optional client-key Gemini pass-through).
+   - **Modular Components (`src/components/`)**: `LocationControls`, `TelemetryVerdictBanner`, `TrendChartCard`, `PollutantBreakdownCard`, `RiskSimulatorCard`, `ActionGuidanceCard`, and `VayuSetuDashboard`.
+2. **Official Rolling CPCB NAQI Math**:
+   - Computes 24-hour rolling averages for `PM2.5`, `PM10`, `NO₂`, and `SO₂`, and 8-hour rolling averages for `O₃` and `CO` ($\mu\text{g/m}^3 \to \text{mg/m}^3$) prior to CPCB linear interpolation.
+3. **Graceful OpenAQ v3 25 km Fallback Status**:
+   - `GET /api/location` queries Nominatim and OpenAQ v3 (`radius=25000`) in parallel and cleanly returns `telemetryFallback` (`STATION_FOUND`, `OPENAQ_KEY_NOT_CONFIGURED`, `NO_STATION_WITHIN_25KM`, or `OPENAQ_UNAVAILABLE`) so missing station keys or rural coverage gaps surface cleanly as Open-Meteo modelled grid fallback.
 
 ---
 
 ## 3. How the Solution Works
 
-- `GET /api/location?lat=<lat>&lon=<lon>` → `{ resolvedPlace: { locality, district, state, country, areaType }, nearestCenter: { name, distanceKm, latitude, longitude, provider } | null }`
-- `POST /api/calculate` → `{ aqi, categoryCode, dominantPollutant, pollutants, safestWindow, peakWindow, hourlySeries, weather, ml }`
-- `POST /api/ai-insights` → `{ enabled: false }` or `{ enabled: true, model, response, raw }`
+- `GET /api/location?lat=<lat>&lon=<lon>` — Resolves locality/district/state/areaType and nearest OpenAQ station (or clean grid fallback status).
+- `GET /api/geocode?q=<query>` — Searches villages, campuses, towns, and cities via Nominatim + Open-Meteo.
+- `POST /api/calculate` — Fetches live Open-Meteo air & weather, computes rolling CPCB NAQI, 24h windows, and `VayuRisk-ML` outputs.
+- `POST /api/ai-insights` — Optional client-key Gemini pass-through (`{ enabled: false }` when omitted; never stores keys on the server).
 
 ---
 
 ## 4. Assumptions Made
 
-1. **Keyless Upstream Endpoints**: Open-Meteo and OpenStreetMap Nominatim work without keys. OpenAQ v3 requires an `X-API-Key` header in production; in strictly keyless operation `nearestCenter` cleanly returns `null` unless the caller supplies an optional `x-openaq-api-key` header.
-2. **Modelled Grid Telemetry**: Open-Meteo supplies modelled hourly atmospheric grid data (`surface_pressure`, pollutants, and weather) and fails explicitly (`502`) rather than returning fabricated mock values.
-3. **Synthetic Training Calibration**: `VayuRisk-ML` is trained on 2,400 synthetic CPCB/WHO-calibrated scenarios (`80/20` split, Ridge $\lambda = 1.5$) for educational risk scoring.
+1. Open-Meteo provides modelled grid telemetry (`Modelled Grid Data (Open-Meteo)`), while OpenAQ v3 ground station metadata requires an optional client `x-openaq-api-key` header in production.
+2. `VayuRisk-ML` (`Local Model Estimate`) is trained via pure Node.js Ridge Regression ($\lambda = 1.5$) on 2,400 synthetic CPCB/WHO-calibrated scenarios (`src/data/risk-model.json`, `1.19 KB`).
+3. Upstream telemetry errors fail cleanly (`502`) with a Retry action rather than substituting fabricated numbers.
 
 ---
 
@@ -47,7 +47,8 @@ Designed as a fast, deterministic JSON backend service returning clean geographi
 ```bash
 npm install
 npm run train:model
-npm test
 npm run lint
+npm test
 npm run build
+npm run dev
 ```

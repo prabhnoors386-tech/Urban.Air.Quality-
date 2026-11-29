@@ -84,4 +84,5 @@ export class TtlCache<T> {
 }
 
 export const locationCache = new TtlCache<unknown>(DEFAULT_CACHE_TTL_MS, 300);
+export const geocodeCache = new TtlCache<unknown>(DEFAULT_CACHE_TTL_MS, 300);
 export const telemetryCache = new TtlCache<unknown>(DEFAULT_CACHE_TTL_MS, 250);

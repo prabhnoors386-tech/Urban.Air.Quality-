@@ -30,6 +30,7 @@ export type VulnerabilityProfile =
   | "athlete_student";
 
 export type RiskLevelCode = "LOW" | "ELEVATED" | "HIGH" | "CRITICAL";
+export type VerdictLevel = "GOOD" | "CAUTION" | "AVOID";
 
 export interface ResolvedPlace {
   locality: string;
@@ -47,9 +48,37 @@ export interface NearestCenter {
   provider: string;
 }
 
+export type TelemetryFallbackStatus =
+  | "STATION_FOUND"
+  | "OPENAQ_KEY_NOT_CONFIGURED"
+  | "NO_STATION_WITHIN_25KM"
+  | "OPENAQ_UNAVAILABLE";
+
+export interface TelemetryFallbackInfo {
+  status: TelemetryFallbackStatus;
+  mode: "STATION_AND_GRID" | "MODELLED_GRID_FALLBACK";
+  radiusKm: number;
+  provider: string;
+  message: string;
+}
+
 export interface LocationResponse {
   resolvedPlace: ResolvedPlace;
   nearestCenter: NearestCenter | null;
+  telemetryFallback: TelemetryFallbackInfo;
+}
+
+export interface GeocodeSearchResult {
+  id: string;
+  name: string;
+  displayLabel: string;
+  areaType: AreaType;
+  district: string | null;
+  state: string | null;
+  country: string;
+  latitude: number;
+  longitude: number;
+  source: "nominatim" | "open-meteo";
 }
 
 export interface PollutantSnapshot {
@@ -115,12 +144,7 @@ export interface WeatherMetrics {
 }
 
 export interface CalculateConditions {
-  mode?:
-    | "home"
-    | "outside"
-    | "commute"
-    | "custom"
-    | CommuteMode;
+  mode?: "home" | "outside" | "commute" | "custom" | CommuteMode;
   vulnerabilityFactor?: VulnerabilityProfile | number;
   commuteFactor?: CommuteMode | number;
   outdoorHours?: number;
@@ -190,6 +214,8 @@ export interface CalculateResponse {
   peakWindow: TimeWindowSummary;
   hourlySeries: HourlySeriesPoint[];
   weather: WeatherMetrics;
+  fetchedAtIso: string;
+  cached: boolean;
   ml: {
     exposureScore: number;
     riskLevelCode: RiskLevelCode;
@@ -205,4 +231,57 @@ export interface CalculateResponse {
     };
     metrics: RiskModelMetrics;
   };
+}
+
+export interface QuickCityOption {
+  id: string;
+  name: string;
+  district: string;
+  state: string;
+  country: string;
+  areaType: AreaType;
+  latitude: number;
+  longitude: number;
+}
+
+export interface ExposureVerdict {
+  level: VerdictLevel;
+  headline: string;
+  summary: string;
+  maskRecommended: boolean;
+}
+
+export interface RoutineBlock {
+  id: string;
+  period: string;
+  windowLabel: string;
+  title: string;
+  detail: string;
+}
+
+export interface IndoorStep {
+  id: string;
+  title: string;
+  detail: string;
+  priority: "essential" | "recommended";
+}
+
+export interface ChecklistItem {
+  id: string;
+  label: string;
+  detail: string;
+}
+
+export interface LocalGuidancePlan {
+  verdict: ExposureVerdict;
+  routines: RoutineBlock[];
+  indoorSteps: IndoorStep[];
+  checklist: ChecklistItem[];
+}
+
+export interface AiInsightsResponse {
+  enabled: boolean;
+  model?: string;
+  response?: string;
+  error?: string;
 }

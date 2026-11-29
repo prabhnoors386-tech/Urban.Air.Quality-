@@ -20,6 +20,14 @@ export const locationQuerySchema = z.object({
   ),
 });
 
+export const geocodeQuerySchema = z.object({
+  q: z
+    .string()
+    .trim()
+    .min(2, "Search query must be at least 2 characters.")
+    .max(120, "Search query must be 120 characters or fewer."),
+});
+
 export const vulnerabilityProfileSchema = z.enum([
   "children",
   "senior_respiratory",
@@ -65,6 +73,7 @@ export const conditionsSchema = z
 export const calculateRequestSchema = z.object({
   latitude: z.number().finite().min(-90).max(90),
   longitude: z.number().finite().min(-180).max(180),
+  bypassCache: z.boolean().optional(),
   conditions: conditionsSchema,
 });
 

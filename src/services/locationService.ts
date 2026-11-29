@@ -1,38 +1,26 @@
 import { locationCache } from "@/lib/cache";
 import type {
-  AreaType,
   LocationResponse,
   NearestCenter,
   ResolvedPlace,
+  TelemetryFallbackInfo,
 } from "@/lib/types";
+import {
+  classifyOsmAreaType,
+  fetchJsonStatus,
+  fetchJsonWithTimeout,
+  NOMINATIM_USER_AGENT,
+  type OsmAddressFields,
+} from "@/services/http";
 
-const USER_AGENT = "VayuSetu/1.0 (backend-location-service)";
-const TIMEOUT_MS = 8000;
+const OPENAQ_RADIUS_METERS = 25000;
+const OPENAQ_RADIUS_KM = 25;
 
-interface NominatimAddress {
-  village?: string;
-  hamlet?: string;
-  suburb?: string;
-  neighbourhood?: string;
-  quarter?: string;
-  university?: string;
-  college?: string;
-  school?: string;
-  amenity?: string;
-  town?: string;
-  city?: string;
-  county?: string;
-  state_district?: string;
-  city_district?: string;
-  state?: string;
-  country?: string;
-}
-
-interface NominatimReverseResponse {
+interface NominatimReversePayload {
   name?: string;
   category?: string;
   type?: string;
-  address?: NominatimAddress;
+  address?: OsmAddressFields;
 }
 
 interface OpenAqLocationItem {
@@ -47,6 +35,10 @@ interface OpenAqLocationItem {
   owner?: { name?: string } | null;
 }
 
+interface OpenAqResponsePayload {
+  results?: OpenAqLocationItem[];
+}
+
 function haversineKm(
   lat1: number,
   lon1: number,
@@ -54,42 +46,16 @@ function haversineKm(
   lon2: number
 ): number {
   const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const r = 6371;
+  const earthRadiusKm = 6371;
   const dLat = toRad(lat2 - lat1);
   const dLon = toRad(lon2 - lon1);
   const a =
     Math.sin(dLat / 2) ** 2 +
     Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return Number((2 * r * Math.asin(Math.sqrt(a))).toFixed(2));
+  return Number((2 * earthRadiusKm * Math.asin(Math.sqrt(a))).toFixed(2));
 }
 
-function classifyAreaType(
-  rawType?: string,
-  rawCategory?: string,
-  address?: NominatimAddress,
-  nameHint?: string
-): AreaType {
-  const joined = `${rawType ?? ""} ${rawCategory ?? ""} ${address?.amenity ?? ""} ${nameHint ?? ""}`.toLowerCase();
-  if (
-    address?.university ||
-    address?.college ||
-    /\b(university|college|campus|institute|iit|nit|iim|iiit)\b/.test(joined)
-  ) {
-    return "campus";
-  }
-  if (address?.village || address?.hamlet || /\b(village|hamlet)\b/.test(joined)) {
-    return "village";
-  }
-  if (address?.town || /\btown\b/.test(joined)) {
-    return "town";
-  }
-  if (address?.city || address?.suburb || /\bcity\b/.test(joined)) {
-    return "city";
-  }
-  return "region";
-}
-
-async function fetchNominatimReverse(
+async function fetchNominatimPlace(
   lat: number,
   lon: number
 ): Promise<ResolvedPlace> {
@@ -100,20 +66,16 @@ async function fetchNominatimReverse(
   url.searchParams.set("zoom", "16");
   url.searchParams.set("addressdetails", "1");
 
-  const res = await fetch(url.toString(), {
-    headers: {
-      "User-Agent": USER_AGENT,
-      Accept: "application/json",
-    },
-    signal: AbortSignal.timeout(TIMEOUT_MS),
-    cache: "no-store",
-  });
+  const data = await fetchJsonWithTimeout<NominatimReversePayload>(
+    url.toString(),
+    {
+      headers: {
+        "User-Agent": NOMINATIM_USER_AGENT,
+        Accept: "application/json",
+      },
+    }
+  );
 
-  if (!res.ok) {
-    throw new Error(`Nominatim reverse-geocode failed (HTTP ${res.status}).`);
-  }
-
-  const data = (await res.json()) as NominatimReverseResponse;
   const addr = data.address ?? {};
   const locality =
     addr.university ||
@@ -136,62 +98,112 @@ async function fetchNominatimReverse(
     district: addr.state_district || addr.county || addr.city_district || null,
     state: addr.state || null,
     country: addr.country || null,
-    areaType: classifyAreaType(data.type, data.category, addr, locality),
+    areaType: classifyOsmAreaType(data.type, data.category, addr, locality),
   };
 }
 
-async function fetchNearestOpenAqCenter(
+interface OpenAqLookupResult {
+  nearestCenter: NearestCenter | null;
+  telemetryFallback: TelemetryFallbackInfo;
+}
+
+function buildGridFallback(
+  status: TelemetryFallbackInfo["status"],
+  message: string
+): TelemetryFallbackInfo {
+  return {
+    status,
+    mode: "MODELLED_GRID_FALLBACK",
+    radiusKm: OPENAQ_RADIUS_KM,
+    provider: "Open-Meteo Modelled Grid",
+    message,
+  };
+}
+
+async function fetchOpenAqNearestCenter(
   lat: number,
   lon: number,
   optionalOpenAqKey?: string
-): Promise<NearestCenter | null> {
-  const url = `https://api.openaq.org/v3/locations?coordinates=${lat.toFixed(5)},${lon.toFixed(5)}&radius=25000&limit=3`;
-  const headers: Record<string, string> = {
-    Accept: "application/json",
-  };
+): Promise<OpenAqLookupResult> {
+  const url = `https://api.openaq.org/v3/locations?coordinates=${lat.toFixed(5)},${lon.toFixed(5)}&radius=${OPENAQ_RADIUS_METERS}&limit=3`;
+  const headers: Record<string, string> = { Accept: "application/json" };
   if (optionalOpenAqKey?.trim()) {
     headers["X-API-Key"] = optionalOpenAqKey.trim();
   }
 
-  const res = await fetch(url, {
-    headers,
-    signal: AbortSignal.timeout(TIMEOUT_MS),
-    cache: "no-store",
-  });
+  try {
+    const res = await fetchJsonStatus<OpenAqResponsePayload>(url, { headers });
+    if (res.status === 401 || res.status === 403) {
+      return {
+        nearestCenter: null,
+        telemetryFallback: buildGridFallback(
+          "OPENAQ_KEY_NOT_CONFIGURED",
+          "OpenAQ v3 key not supplied; using live Open-Meteo modelled grid telemetry."
+        ),
+      };
+    }
 
-  if (!res.ok) {
-    return null;
+    if (!res.ok || !res.data) {
+      return {
+        nearestCenter: null,
+        telemetryFallback: buildGridFallback(
+          "OPENAQ_UNAVAILABLE",
+          "OpenAQ station index unavailable; using live Open-Meteo modelled grid telemetry."
+        ),
+      };
+    }
+
+    const candidates: NearestCenter[] = [];
+    for (const item of res.data.results ?? []) {
+      const cLat = item.coordinates?.latitude;
+      const cLon = item.coordinates?.longitude;
+      if (typeof cLat !== "number" || typeof cLon !== "number") continue;
+
+      const distanceKm =
+        typeof item.distance === "number" && Number.isFinite(item.distance)
+          ? Number((item.distance / 1000).toFixed(2))
+          : haversineKm(lat, lon, cLat, cLon);
+
+      candidates.push({
+        name: item.name || `OpenAQ Station ${item.id ?? ""}`.trim(),
+        distanceKm,
+        latitude: Number(cLat.toFixed(5)),
+        longitude: Number(cLon.toFixed(5)),
+        provider: item.provider?.name || item.owner?.name || "OpenAQ v3",
+      });
+    }
+
+    if (candidates.length === 0) {
+      return {
+        nearestCenter: null,
+        telemetryFallback: buildGridFallback(
+          "NO_STATION_WITHIN_25KM",
+          "No OpenAQ monitoring station found within 25 km; using live Open-Meteo modelled grid."
+        ),
+      };
+    }
+
+    candidates.sort((a, b) => a.distanceKm - b.distanceKm);
+    const nearest = candidates[0];
+    return {
+      nearestCenter: nearest,
+      telemetryFallback: {
+        status: "STATION_FOUND",
+        mode: "STATION_AND_GRID",
+        radiusKm: OPENAQ_RADIUS_KM,
+        provider: nearest.provider,
+        message: `Nearest reference station ${nearest.name} (${nearest.distanceKm} km away) alongside Open-Meteo grid telemetry.`,
+      },
+    };
+  } catch {
+    return {
+      nearestCenter: null,
+      telemetryFallback: buildGridFallback(
+        "OPENAQ_UNAVAILABLE",
+        "OpenAQ lookup timed out; using live Open-Meteo modelled grid telemetry."
+      ),
+    };
   }
-
-  const json = (await res.json()) as { results?: OpenAqLocationItem[] };
-  const results = json.results ?? [];
-  if (results.length === 0) {
-    return null;
-  }
-
-  const candidates: NearestCenter[] = [];
-  for (const item of results) {
-    const cLat = item.coordinates?.latitude;
-    const cLon = item.coordinates?.longitude;
-    if (typeof cLat !== "number" || typeof cLon !== "number") continue;
-
-    const distanceKm =
-      typeof item.distance === "number" && Number.isFinite(item.distance)
-        ? Number((item.distance / 1000).toFixed(2))
-        : haversineKm(lat, lon, cLat, cLon);
-
-    candidates.push({
-      name: item.name || `OpenAQ Station ${item.id ?? ""}`.trim(),
-      distanceKm,
-      latitude: Number(cLat.toFixed(5)),
-      longitude: Number(cLon.toFixed(5)),
-      provider: item.provider?.name || item.owner?.name || "OpenAQ v3",
-    });
-  }
-
-  if (candidates.length === 0) return null;
-  candidates.sort((a, b) => a.distanceKm - b.distanceKm);
-  return candidates[0];
 }
 
 export async function resolveLocationAndCenter(
@@ -205,24 +217,15 @@ export async function resolveLocationAndCenter(
     if (cached) return cached;
   }
 
-  const [nominatimSettled, openAqSettled] = await Promise.allSettled([
-    fetchNominatimReverse(lat, lon),
-    fetchNearestOpenAqCenter(lat, lon, optionalOpenAqKey),
+  const [resolvedPlace, stationLookup] = await Promise.all([
+    fetchNominatimPlace(lat, lon),
+    fetchOpenAqNearestCenter(lat, lon, optionalOpenAqKey),
   ]);
-
-  if (nominatimSettled.status === "rejected") {
-    throw nominatimSettled.reason instanceof Error
-      ? nominatimSettled.reason
-      : new Error("OpenStreetMap Nominatim reverse-geocoding failed.");
-  }
-
-  const resolvedPlace = nominatimSettled.value;
-  const nearestCenter =
-    openAqSettled.status === "fulfilled" ? openAqSettled.value : null;
 
   const payload: LocationResponse = {
     resolvedPlace,
-    nearestCenter,
+    nearestCenter: stationLookup.nearestCenter,
+    telemetryFallback: stationLookup.telemetryFallback,
   };
 
   if (!optionalOpenAqKey) {

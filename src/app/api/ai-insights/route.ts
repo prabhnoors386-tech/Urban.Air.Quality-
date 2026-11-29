@@ -1,146 +1,47 @@
-import { NextRequest, NextResponse } from "next/server";
-import { aiInsightsRateLimiter, getClientIp } from "@/lib/rateLimit";
+import { NextRequest } from "next/server";
+import {
+  enforceRateLimit,
+  jsonNoStore,
+  parseJsonBody,
+  validationErrorResponse,
+} from "@/lib/apiHelpers";
+import { aiInsightsRateLimiter } from "@/lib/rateLimit";
 import { aiInsightsRequestSchema } from "@/lib/validation";
-
-const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
-const TIMEOUT_MS = 12000;
-
-interface GeminiGenerateResponse {
-  candidates?: Array<{
-    content?: {
-      parts?: Array<{ text?: string }>;
-    };
-  }>;
-  error?: {
-    message?: string;
-    code?: number;
-  };
-}
+import { forwardCalculatedDataToGemini } from "@/services/geminiInsights";
 
 export async function POST(request: NextRequest) {
-  const clientIp = getClientIp(request.headers);
-  const rate = aiInsightsRateLimiter.check(`ai-insights:${clientIp}`);
+  const limit = enforceRateLimit(
+    aiInsightsRateLimiter,
+    "ai-insights",
+    request.headers
+  );
+  if (limit.response) return limit.response;
 
-  if (!rate.allowed) {
-    return NextResponse.json(
-      { error: "Rate limit exceeded." },
-      {
-        status: 429,
-        headers: {
-          "Retry-After": String(rate.retryAfterSeconds),
-          "Cache-Control": "no-store",
-        },
-      }
-    );
-  }
+  const parsedBody = await parseJsonBody(request);
+  if (parsedBody.errorResponse) return parsedBody.errorResponse;
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json(
-      { error: "Invalid JSON payload." },
-      { status: 400, headers: { "Cache-Control": "no-store" } }
-    );
-  }
-
-  const parsed = aiInsightsRequestSchema.safeParse(body);
+  const parsed = aiInsightsRequestSchema.safeParse(parsedBody.data);
   if (!parsed.success) {
-    return NextResponse.json(
-      {
-        error: "Validation failed.",
-        details: parsed.error.issues.map((i) => i.message),
-      },
-      { status: 400, headers: { "Cache-Control": "no-store" } }
-    );
+    return validationErrorResponse(parsed.error);
   }
 
   const { calculatedData, apiKey, model } = parsed.data;
   if (!apiKey) {
-    return NextResponse.json(
-      { enabled: false },
-      { status: 200, headers: { "Cache-Control": "no-store" } }
-    );
+    return jsonNoStore({ enabled: false }, 200);
   }
 
-  const targetModel = model || DEFAULT_GEMINI_MODEL;
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(targetModel)}:generateContent`;
-
   try {
-    const geminiRes = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [
-            {
-              text: "Interpret only the pre-calculated JSON metrics provided. Do not alter or invent air quality, weather, or ML values.",
-            },
-          ],
-        },
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                text: JSON.stringify(calculatedData),
-              },
-            ],
-          },
-        ],
-      }),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-      cache: "no-store",
+    const result = await forwardCalculatedDataToGemini({
+      calculatedData,
+      apiKey,
+      model,
     });
-
-    const data = (await geminiRes.json()) as GeminiGenerateResponse;
-    if (!geminiRes.ok) {
-      return NextResponse.json(
-        {
-          enabled: true,
-          error:
-            data.error?.message ||
-            `Gemini upstream error (HTTP ${geminiRes.status}).`,
-        },
-        {
-          status: geminiRes.status >= 400 && geminiRes.status < 500 ? 400 : 502,
-          headers: { "Cache-Control": "no-store" },
-        }
-      );
-    }
-
-    const text =
-      data.candidates?.[0]?.content?.parts
-        ?.map((p) => p.text ?? "")
-        .join("")
-        .trim() ?? "";
-
-    return NextResponse.json(
-      {
-        enabled: true,
-        model: targetModel,
-        response: text,
-        raw: data,
-      },
-      {
-        status: 200,
-        headers: {
-          "Cache-Control": "no-store",
-          "X-RateLimit-Remaining": String(rate.remaining),
-        },
-      }
-    );
+    return jsonNoStore(result.body, result.statusCode, {
+      "X-RateLimit-Remaining": String(limit.remaining),
+    });
   } catch (error) {
     const message =
-      error instanceof Error
-        ? error.message
-        : "Gemini pass-through request failed.";
-    return NextResponse.json(
-      { enabled: true, error: message },
-      { status: 502, headers: { "Cache-Control": "no-store" } }
-    );
+      error instanceof Error ? error.message : "AI pass-through request failed.";
+    return jsonNoStore({ enabled: true, error: message }, 502);
   }
 }

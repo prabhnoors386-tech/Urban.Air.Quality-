@@ -1,6 +1,12 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest } from "next/server";
+import {
+  enforceRateLimit,
+  jsonNoStore,
+  parseJsonBody,
+  validationErrorResponse,
+} from "@/lib/apiHelpers";
 import { findSafestAndPeakWindows } from "@/lib/aqi";
-import { calculateRateLimiter, getClientIp } from "@/lib/rateLimit";
+import { calculateRateLimiter } from "@/lib/rateLimit";
 import {
   computeWhatIfDeltas,
   estimatePeakOverlap,
@@ -12,52 +18,33 @@ import { calculateRequestSchema } from "@/lib/validation";
 import { fetchLiveOpenMeteoTelemetry } from "@/services/openMeteo";
 
 export async function POST(request: NextRequest) {
-  const clientIp = getClientIp(request.headers);
-  const rate = calculateRateLimiter.check(`calculate:${clientIp}`);
+  const limit = enforceRateLimit(
+    calculateRateLimiter,
+    "calculate",
+    request.headers
+  );
+  if (limit.response) return limit.response;
 
-  if (!rate.allowed) {
-    return NextResponse.json(
-      { error: "Rate limit exceeded." },
-      {
-        status: 429,
-        headers: {
-          "Retry-After": String(rate.retryAfterSeconds),
-          "Cache-Control": "no-store",
-        },
-      }
-    );
-  }
+  const parsedBody = await parseJsonBody(request);
+  if (parsedBody.errorResponse) return parsedBody.errorResponse;
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json(
-      { error: "Invalid JSON payload." },
-      { status: 400, headers: { "Cache-Control": "no-store" } }
-    );
-  }
-
-  const parsed = calculateRequestSchema.safeParse(body);
+  const parsed = calculateRequestSchema.safeParse(parsedBody.data);
   if (!parsed.success) {
-    return NextResponse.json(
-      {
-        error: "Validation failed.",
-        details: parsed.error.issues.map((i) => i.message),
-      },
-      { status: 400, headers: { "Cache-Control": "no-store" } }
-    );
+    return validationErrorResponse(parsed.error);
   }
 
-  const { latitude, longitude, conditions } = parsed.data;
+  const { latitude, longitude, bypassCache, conditions } = parsed.data;
 
   try {
-    const telemetry = await fetchLiveOpenMeteoTelemetry(latitude, longitude);
+    const telemetry = await fetchLiveOpenMeteoTelemetry(
+      latitude,
+      longitude,
+      Boolean(bypassCache)
+    );
     const { safestWindow, peakWindow } = findSafestAndPeakWindows(
       telemetry.hourlySeries
     );
-
-    const peakSmogExposure = estimatePeakOverlap(
+    const peakOverlap = estimatePeakOverlap(
       telemetry.naqi.aqi,
       safestWindow,
       peakWindow,
@@ -68,7 +55,7 @@ export async function POST(request: NextRequest) {
       pm25: telemetry.naqi.subIndices.pm2_5?.rollingAvg ?? 0,
       pm10: telemetry.naqi.subIndices.pm10?.rollingAvg ?? 0,
       no2: telemetry.naqi.subIndices.nitrogen_dioxide?.rollingAvg ?? 0,
-      peakSmogExposure,
+      peakSmogExposure: peakOverlap,
       conditions,
     });
 
@@ -84,6 +71,8 @@ export async function POST(request: NextRequest) {
       peakWindow,
       hourlySeries: telemetry.hourlySeries,
       weather: telemetry.weather,
+      fetchedAtIso: telemetry.fetchedAtIso,
+      cached: telemetry.cached,
       ml: {
         exposureScore: prediction.exposureScore,
         riskLevelCode: prediction.riskLevelCode,
@@ -93,21 +82,12 @@ export async function POST(request: NextRequest) {
       },
     };
 
-    return NextResponse.json(payload, {
-      status: 200,
-      headers: {
-        "Cache-Control": "no-store",
-        "X-RateLimit-Remaining": String(rate.remaining),
-      },
+    return jsonNoStore(payload, 200, {
+      "X-RateLimit-Remaining": String(limit.remaining),
     });
   } catch (error) {
     const message =
-      error instanceof Error
-        ? error.message
-        : "Upstream telemetry fetch failed.";
-    return NextResponse.json(
-      { error: message },
-      { status: 502, headers: { "Cache-Control": "no-store" } }
-    );
+      error instanceof Error ? error.message : "Telemetry fetch failed.";
+    return jsonNoStore({ error: message }, 502);
   }
 }
